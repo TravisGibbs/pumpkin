@@ -2,10 +2,10 @@
 # claude-tasks — view Claude Code background task outputs
 #
 # Usage:
-#   claude-tasks          List all tasks across sessions
-#   claude-tasks <id>     Show full output of a task
-#   claude-tasks -f <id>  Follow/tail a running task
-#   claude-tasks -l       List tasks for current directory only
+#   claude-tasks              Interactive picker (5 most recent)
+#   claude-tasks -a           List all tasks
+#   claude-tasks <id>         Show full output of a task
+#   claude-tasks -f <id>      Follow/tail a running task
 
 TASK_ROOT="/private/tmp/claude-501"
 BOLD='\033[1m'
@@ -16,11 +16,10 @@ CYAN='\033[36m'
 NC='\033[0m'
 
 # Show full output of a specific task
-if [[ "$1" != "" && "$1" != "-l" && "$1" != "-f" ]]; then
+if [[ "$1" != "" && "$1" != "-a" && "$1" != "-f" && "$1" != "-l" ]]; then
     TASK_ID="$1"
     FILE=$(find "$TASK_ROOT" -name "${TASK_ID}.output" 2>/dev/null | head -1)
     if [[ -z "$FILE" ]]; then
-        # Try partial match
         FILE=$(find "$TASK_ROOT" -name "*.output" 2>/dev/null | grep "$TASK_ID" | head -1)
     fi
     if [[ -z "$FILE" ]]; then
@@ -52,63 +51,113 @@ if [[ "$1" == "-f" && -n "$2" ]]; then
     exit 0
 fi
 
-# List tasks
-echo -e "${BOLD}Claude Code Background Tasks${NC}"
-echo ""
+# Collect all task files sorted by modification time (newest first)
+collect_tasks() {
+    find "$TASK_ROOT" -name "*.output" -type f 2>/dev/null -exec stat -f "%m %N" {} \; | sort -rn
+}
 
-# Filter by current directory if -l
-if [[ "$1" == "-l" ]]; then
-    CWD_ENCODED=$(echo "$PWD" | sed 's|/|-|g')
-    SEARCH_PATH="$TASK_ROOT/$CWD_ENCODED"
-    if [[ ! -d "$SEARCH_PATH" ]]; then
-        echo "No tasks found for current directory"
-        exit 0
-    fi
-    DIRS="$SEARCH_PATH"
-else
-    DIRS=$(find "$TASK_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
-fi
+# Full listing mode
+if [[ "$1" == "-a" || "$1" == "-l" ]]; then
+    echo -e "${BOLD}Claude Code Background Tasks${NC}"
+    echo ""
 
-for SESSION_DIR in $DIRS; do
-    TASK_DIR="$SESSION_DIR"
-    # Find the tasks subdirectory
-    for SUBDIR in "$SESSION_DIR"/*/tasks; do
-        if [[ -d "$SUBDIR" ]]; then
-            TASK_DIR="$SUBDIR"
-            break
-        fi
-    done
-
-    # Get session name from path
-    SESSION_NAME=$(basename "$SESSION_DIR" | sed 's/^-//' | sed 's/-/\//g')
-
-    TASK_FILES=$(find "$TASK_DIR" -name "*.output" -type f 2>/dev/null | sort -t/ -k$(echo "$TASK_DIR" | tr '/' '\n' | wc -l | xargs) -r)
-
-    if [[ -z "$TASK_FILES" ]]; then
-        continue
-    fi
-
-    echo -e "${CYAN}${SESSION_NAME}${NC}"
-
-    echo "$TASK_FILES" | while read -r FILE; do
+    collect_tasks | while read -r MTIME FILE; do
         TASK_ID=$(basename "$FILE" .output)
-        SIZE=$(wc -c < "$FILE" 2>/dev/null | xargs)
         LINES=$(wc -l < "$FILE" 2>/dev/null | xargs)
-        MODIFIED=$(stat -f "%Sm" -t "%H:%M" "$FILE" 2>/dev/null || stat -c "%y" "$FILE" 2>/dev/null | cut -d' ' -f2 | cut -d. -f1)
-
-        # Check if still being written to (running)
+        MODIFIED=$(stat -f "%Sm" -t "%H:%M" "$FILE" 2>/dev/null)
         RECENT=$(find "$FILE" -mmin -1 2>/dev/null)
-        if [[ -n "$RECENT" ]]; then
-            STATUS="${GREEN}running${NC}"
-        else
-            STATUS="${DIM}done${NC}"
-        fi
-
-        # First line as description
+        STATUS="${DIM}done${NC}"
+        [[ -n "$RECENT" ]] && STATUS="${GREEN}running${NC}"
         DESC=$(head -1 "$FILE" 2>/dev/null | cut -c1-60)
 
-        printf "  ${BOLD}%-14s${NC} %b  ${DIM}%5s lines  %s${NC}  %s\n" \
-            "$TASK_ID" "$STATUS" "$LINES" "$MODIFIED" "$DESC"
+        # Get project name from path
+        PROJECT=$(echo "$FILE" | sed "s|$TASK_ROOT/||" | cut -d'/' -f1 | sed 's/^-//' | sed 's/-/\//g')
+
+        printf "  ${BOLD}%-14s${NC} %b  ${DIM}%5s lines  %s  %-20s${NC}  %s\n" \
+            "$TASK_ID" "$STATUS" "$LINES" "$MODIFIED" "$PROJECT" "$DESC"
     done
+    exit 0
+fi
+
+# Interactive picker — show 5 most recent, let user choose
+TASKS=()
+IDS=()
+DESCS=()
+STATUSES=()
+
+while IFS= read -r LINE; do
+    MTIME=$(echo "$LINE" | cut -d' ' -f1)
+    FILE=$(echo "$LINE" | cut -d' ' -f2-)
+
+    TASK_ID=$(basename "$FILE" .output)
+    LINES=$(wc -l < "$FILE" 2>/dev/null | xargs)
+    MODIFIED=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M" "$FILE" 2>/dev/null)
+    DESC=$(head -1 "$FILE" 2>/dev/null | cut -c1-70)
+    PROJECT=$(echo "$FILE" | sed "s|$TASK_ROOT/||" | cut -d'/' -f1 | sed 's/^-//' | sed 's/-/\//g')
+
+    RECENT=$(find "$FILE" -mmin -1 2>/dev/null)
+    if [[ -n "$RECENT" ]]; then
+        STATUS="running"
+    else
+        STATUS="done"
+    fi
+
+    TASKS+=("$FILE")
+    IDS+=("$TASK_ID")
+    DESCS+=("$DESC")
+    STATUSES+=("$STATUS")
+
+    if [[ ${#TASKS[@]} -ge 5 ]]; then
+        break
+    fi
+done < <(collect_tasks)
+
+if [[ ${#TASKS[@]} -eq 0 ]]; then
+    echo "No tasks found"
+    exit 0
+fi
+
+echo -e "${BOLD}Recent tasks:${NC}"
+echo ""
+
+for i in "${!TASKS[@]}"; do
+    NUM=$((i + 1))
+    FILE="${TASKS[$i]}"
+    LINES=$(wc -l < "$FILE" 2>/dev/null | xargs)
+    MODIFIED=$(stat -f "%Sm" -t "%H:%M" "$FILE" 2>/dev/null)
+    PROJECT=$(echo "$FILE" | sed "s|$TASK_ROOT/||" | cut -d'/' -f1 | sed 's/^-//' | sed 's/-/\//g')
+
+    if [[ "${STATUSES[$i]}" == "running" ]]; then
+        STAT_DISPLAY="${GREEN}running${NC}"
+    else
+        STAT_DISPLAY="${DIM}done${NC}"
+    fi
+
+    DESC="${DESCS[$i]}"
+    # Truncate description for clean display
+    [[ ${#DESC} -gt 55 ]] && DESC="${DESC:0:52}..."
+
+    printf "  ${BOLD}${CYAN}%d)${NC} %b ${DIM}%5s lines  %s${NC}  ${DIM}%s${NC}\n" \
+        "$NUM" "$STAT_DISPLAY" "$LINES" "$MODIFIED" "$PROJECT"
+    printf "     %s\n" "$DESC"
     echo ""
 done
+
+echo -ne "${BOLD}Pick a task [1-${#TASKS[@]}]:${NC} "
+read -r CHOICE
+
+if [[ "$CHOICE" =~ ^[0-9]+$ ]] && [[ "$CHOICE" -ge 1 ]] && [[ "$CHOICE" -le ${#TASKS[@]} ]]; then
+    IDX=$((CHOICE - 1))
+    FILE="${TASKS[$IDX]}"
+    TASK_ID="${IDS[$IDX]}"
+
+    echo ""
+    echo -e "${BOLD}Task:${NC} $TASK_ID"
+    echo -e "${DIM}File: $FILE${NC}"
+    echo -e "${DIM}Size: $(wc -c < "$FILE" | xargs) bytes, $(wc -l < "$FILE" | xargs) lines${NC}"
+    echo ""
+    cat "$FILE"
+else
+    echo "Invalid choice"
+    exit 1
+fi
