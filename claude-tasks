@@ -51,6 +51,13 @@ if [[ "$1" == "-f" && -n "$2" ]]; then
     exit 0
 fi
 
+# Get set of actively-open output files (processes still writing)
+OPEN_FILES=$(lsof +D "$TASK_ROOT" 2>/dev/null | grep '\.output' | awk '{print $NF}' | sort -u)
+
+is_running() {
+    echo "$OPEN_FILES" | grep -qF "$1"
+}
+
 # Collect all task files sorted by modification time (newest first)
 collect_tasks() {
     find "$TASK_ROOT" -name "*.output" -type f 2>/dev/null -exec stat -f "%m %N" {} \; | sort -rn
@@ -65,9 +72,8 @@ if [[ "$1" == "-a" || "$1" == "-l" ]]; then
         TASK_ID=$(basename "$FILE" .output)
         LINES=$(wc -l < "$FILE" 2>/dev/null | xargs)
         MODIFIED=$(stat -f "%Sm" -t "%H:%M" "$FILE" 2>/dev/null)
-        RECENT=$(find "$FILE" -mmin -1 2>/dev/null)
         STATUS="${DIM}done${NC}"
-        [[ -n "$RECENT" ]] && STATUS="${GREEN}running${NC}"
+        is_running "$FILE" && STATUS="${GREEN}running${NC}"
         DESC=$(head -1 "$FILE" 2>/dev/null | cut -c1-60)
 
         # Get project name from path
@@ -79,37 +85,38 @@ if [[ "$1" == "-a" || "$1" == "-l" ]]; then
     exit 0
 fi
 
-# Interactive picker — show 5 most recent, let user choose
+# Interactive picker — show running tasks first, then most recent, up to 5
 TASKS=()
 IDS=()
 DESCS=()
 STATUSES=()
 
+# First pass: add running tasks
 while IFS= read -r LINE; do
-    MTIME=$(echo "$LINE" | cut -d' ' -f1)
     FILE=$(echo "$LINE" | cut -d' ' -f2-)
+    if is_running "$FILE"; then
+        TASK_ID=$(basename "$FILE" .output)
+        DESC=$(head -1 "$FILE" 2>/dev/null | cut -c1-70)
+        TASKS+=("$FILE")
+        IDS+=("$TASK_ID")
+        DESCS+=("$DESC")
+        STATUSES+=("running")
+    fi
+    [[ ${#TASKS[@]} -ge 5 ]] && break
+done < <(collect_tasks)
+
+# Second pass: fill remaining slots with recent completed tasks
+while IFS= read -r LINE; do
+    [[ ${#TASKS[@]} -ge 5 ]] && break
+    FILE=$(echo "$LINE" | cut -d' ' -f2-)
+    is_running "$FILE" && continue  # already added
 
     TASK_ID=$(basename "$FILE" .output)
-    LINES=$(wc -l < "$FILE" 2>/dev/null | xargs)
-    MODIFIED=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M" "$FILE" 2>/dev/null)
     DESC=$(head -1 "$FILE" 2>/dev/null | cut -c1-70)
-    PROJECT=$(echo "$FILE" | sed "s|$TASK_ROOT/||" | cut -d'/' -f1 | sed 's/^-//' | sed 's/-/\//g')
-
-    RECENT=$(find "$FILE" -mmin -1 2>/dev/null)
-    if [[ -n "$RECENT" ]]; then
-        STATUS="running"
-    else
-        STATUS="done"
-    fi
-
     TASKS+=("$FILE")
     IDS+=("$TASK_ID")
     DESCS+=("$DESC")
-    STATUSES+=("$STATUS")
-
-    if [[ ${#TASKS[@]} -ge 5 ]]; then
-        break
-    fi
+    STATUSES+=("done")
 done < <(collect_tasks)
 
 if [[ ${#TASKS[@]} -eq 0 ]]; then
