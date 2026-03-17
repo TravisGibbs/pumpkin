@@ -1,0 +1,114 @@
+#!/bin/bash
+# claude-tasks — view Claude Code background task outputs
+#
+# Usage:
+#   claude-tasks          List all tasks across sessions
+#   claude-tasks <id>     Show full output of a task
+#   claude-tasks -f <id>  Follow/tail a running task
+#   claude-tasks -l       List tasks for current directory only
+
+TASK_ROOT="/private/tmp/claude-501"
+BOLD='\033[1m'
+DIM='\033[2m'
+GREEN='\033[32m'
+YELLOW='\033[33m'
+CYAN='\033[36m'
+NC='\033[0m'
+
+# Show full output of a specific task
+if [[ "$1" != "" && "$1" != "-l" && "$1" != "-f" ]]; then
+    TASK_ID="$1"
+    FILE=$(find "$TASK_ROOT" -name "${TASK_ID}.output" 2>/dev/null | head -1)
+    if [[ -z "$FILE" ]]; then
+        # Try partial match
+        FILE=$(find "$TASK_ROOT" -name "*.output" 2>/dev/null | grep "$TASK_ID" | head -1)
+    fi
+    if [[ -z "$FILE" ]]; then
+        echo "Task not found: $TASK_ID"
+        exit 1
+    fi
+    echo -e "${BOLD}Task:${NC} $(basename "$FILE" .output)"
+    echo -e "${DIM}File: $FILE${NC}"
+    echo -e "${DIM}Size: $(wc -c < "$FILE" | xargs) bytes, $(wc -l < "$FILE" | xargs) lines${NC}"
+    echo ""
+    cat "$FILE"
+    exit 0
+fi
+
+# Follow a running task
+if [[ "$1" == "-f" && -n "$2" ]]; then
+    FILE=$(find "$TASK_ROOT" -name "${2}.output" 2>/dev/null | head -1)
+    if [[ -z "$FILE" ]]; then
+        FILE=$(find "$TASK_ROOT" -name "*.output" 2>/dev/null | grep "$2" | head -1)
+    fi
+    if [[ -z "$FILE" ]]; then
+        echo "Task not found: $2"
+        exit 1
+    fi
+    echo -e "${BOLD}Following:${NC} $FILE"
+    echo -e "${DIM}Ctrl+C to stop${NC}"
+    echo ""
+    tail -f "$FILE"
+    exit 0
+fi
+
+# List tasks
+echo -e "${BOLD}Claude Code Background Tasks${NC}"
+echo ""
+
+# Filter by current directory if -l
+if [[ "$1" == "-l" ]]; then
+    CWD_ENCODED=$(echo "$PWD" | sed 's|/|-|g')
+    SEARCH_PATH="$TASK_ROOT/$CWD_ENCODED"
+    if [[ ! -d "$SEARCH_PATH" ]]; then
+        echo "No tasks found for current directory"
+        exit 0
+    fi
+    DIRS="$SEARCH_PATH"
+else
+    DIRS=$(find "$TASK_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+fi
+
+for SESSION_DIR in $DIRS; do
+    TASK_DIR="$SESSION_DIR"
+    # Find the tasks subdirectory
+    for SUBDIR in "$SESSION_DIR"/*/tasks; do
+        if [[ -d "$SUBDIR" ]]; then
+            TASK_DIR="$SUBDIR"
+            break
+        fi
+    done
+
+    # Get session name from path
+    SESSION_NAME=$(basename "$SESSION_DIR" | sed 's/^-//' | sed 's/-/\//g')
+
+    TASK_FILES=$(find "$TASK_DIR" -name "*.output" -type f 2>/dev/null | sort -t/ -k$(echo "$TASK_DIR" | tr '/' '\n' | wc -l | xargs) -r)
+
+    if [[ -z "$TASK_FILES" ]]; then
+        continue
+    fi
+
+    echo -e "${CYAN}${SESSION_NAME}${NC}"
+
+    echo "$TASK_FILES" | while read -r FILE; do
+        TASK_ID=$(basename "$FILE" .output)
+        SIZE=$(wc -c < "$FILE" 2>/dev/null | xargs)
+        LINES=$(wc -l < "$FILE" 2>/dev/null | xargs)
+        MODIFIED=$(stat -f "%Sm" -t "%H:%M" "$FILE" 2>/dev/null || stat -c "%y" "$FILE" 2>/dev/null | cut -d' ' -f2 | cut -d. -f1)
+
+        # Check if still being written to (running)
+        RECENT=$(find "$FILE" -mmin -1 2>/dev/null)
+        if [[ -n "$RECENT" ]]; then
+            STATUS="${GREEN}running${NC}"
+        else
+            STATUS="${DIM}done${NC}"
+        fi
+
+        # First line as description
+        DESC=$(head -1 "$FILE" 2>/dev/null | cut -c1-60)
+
+        printf "  ${BOLD}%-14s${NC} %b  ${DIM}%5s lines  %s${NC}  %s\n" \
+            "$TASK_ID" "$STATUS" "$LINES" "$MODIFIED" "$DESC"
+    done
+    echo ""
+done
